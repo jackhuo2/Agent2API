@@ -41,8 +41,11 @@ use crate::server::core::billing::BillingService;
 use crate::server::core::billing::WorkbuddyActivity;
 use crate::server::logging;
 
+mod campaign;
 mod summary;
 mod workbuddy;
+pub use campaign::resolve_schedule_targets;
+pub(crate) use campaign::run_schedule_targets;
 pub(crate) use summary::failure_of;
 
 /// 签到路径上的错误。对应 Node 版抛出的 AccountStoreError：
@@ -191,6 +194,14 @@ fn is_available(account: &Value) -> bool {
         .unwrap_or(true)
 }
 
+/// 账号是否允许参与定时/批量签到（缺省为 `true`，与转发开关 `enabled` 解耦）
+pub fn is_checkin_enabled(account: &Value) -> bool {
+    account
+        .get("checkinEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 pub fn resolve_checkin_targets(
     store: &AccountStore,
     providers: &[String],
@@ -229,6 +240,7 @@ pub fn resolve_checkin_targets(
     let eligible: Vec<Value> = available
         .into_iter()
         .filter(|account| supports_checkin(account))
+        .filter(|account| is_checkin_enabled(account))
         .filter(|account| matches_provider_filter(account, providers))
         .cloned()
         .collect();

@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
-import { compactRequestsDb, fetchStorageInfo, type StorageSummary } from '../core/api'
+import { compactRequestsDb, fetchGatewayConfig, fetchStorageInfo, saveGatewayConfig, type StorageSummary } from '../core/api'
 import { logout } from '../core/auth'
 import { probe } from '../core/client'
 import { formatBytes, formatNumber } from '../core/format'
 import { localeOptions, rawLocale, setLocale, t } from '../core/i18n'
 import { isChineseUnits, type UnitsPreference } from '../core/units'
 import { baseLabel, nativePlatform, openExternalUrl, serverIdentity } from '../core/servers'
+import { useLoginNoAutoOpen } from '../../../ui-shared/login-browser-prefs'
 import { store, useStore, type ThemeMode } from '../core/store'
 import {
   APP_VERSION,
@@ -22,6 +23,7 @@ import {
 import {
   CommonCard,
   CommonScaffold,
+  CommonSwitch,
   getTabMeta,
   ListGroup,
   ListItem,
@@ -61,6 +63,9 @@ export function SettingsView() {
     revision,
   } = useStore()
   const currentLocale = rawLocale()
+  const [loginNoAutoOpen, setLoginNoAutoOpen] = useLoginNoAutoOpen()
+  const [newAccountsDisabled, setNewAccountsDisabled] = useState(false)
+  const [newAccountsDisabledBusy, setNewAccountsDisabledBusy] = useState(false)
   const [langPickerOpen, setLangPickerOpen] = useState(false)
   const [storage, setStorage] = useState<StorageSummary | null>(null)
   const [compacting, setCompacting] = useState(false)
@@ -75,6 +80,33 @@ export function SettingsView() {
   const [updateErr, setUpdateErr] = useState('')
   const platform = nativePlatform()
   const selfUpdate = canSelfUpdate()
+
+  useEffect(() => {
+    if (!session) return
+    const controller = new AbortController()
+    fetchGatewayConfig(controller.signal)
+      .then(cfg => setNewAccountsDisabled(cfg?.newAccountsDisabledByDefault === true))
+      .catch(() => {})
+    return () => controller.abort()
+  }, [session, server, revision])
+
+  async function toggleNewAccountsDisabled(next: boolean) {
+    if (!session || newAccountsDisabledBusy) return
+    const prev = newAccountsDisabled
+    setNewAccountsDisabled(next)
+    setNewAccountsDisabledBusy(true)
+    try {
+      const saved = await saveGatewayConfig({ newAccountsDisabledByDefault: next })
+      const val = typeof saved?.newAccountsDisabledByDefault === 'boolean' ? saved.newAccountsDisabledByDefault : next
+      setNewAccountsDisabled(val)
+      store.toast(val ? t('已开启：新导入/添加的账号将默认设为禁用') : t('已关闭：新导入/添加的账号将默认启用'))
+    } catch (error) {
+      setNewAccountsDisabled(prev)
+      store.toast(t('保存失败：{message}', { message: error instanceof Error ? error.message : String(error) }))
+    } finally {
+      setNewAccountsDisabledBusy(false)
+    }
+  }
 
   useEffect(() => {
     void hasDownloadedApk().then(res => {
@@ -210,6 +242,10 @@ export function SettingsView() {
       }
     } catch (err) {
       setUpdateErr(err instanceof Error ? err.message : '安装失败')
+      const cached = await hasDownloadedApk()
+      if (!cached.exists) {
+        setUpdatePhase(updateInfo?.hasUpdate === true ? 'available' : 'idle')
+      }
     }
   }
 
@@ -324,6 +360,13 @@ export function SettingsView() {
           onClick={() => store.openSheet({ kind: 'forwarding-config' })}
         />
         <ListItem
+          icon='clock'
+          title={t('余额查询调度')}
+          subtitle={t('调用后快速补查、空闲账号自动降频、禁用账号策略与同出口错峰')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'usage-schedule' })}
+        />
+        <ListItem
           icon='bell'
           title='系统通知'
           subtitle='登录成功/失败提醒、自动签到失败通知（Webhook / Telegram / Bark）'
@@ -407,6 +450,31 @@ export function SettingsView() {
       </CommonCard>
 
       <ListGroup>
+        <ListItem
+          icon='link'
+          title={t('使用系统浏览器时不自动打开')}
+          subtitle={t('仅生成只读授权链接供复制，不自动跳转浏览器')}
+          trailing={
+            <CommonSwitch
+              checked={loginNoAutoOpen}
+              onChange={setLoginNoAutoOpen}
+            />
+          }
+        />
+        {session ? (
+          <ListItem
+            icon='shield'
+            title={t('新导入/添加的账号默认设为禁用')}
+            subtitle={t('不自动查余额、签到或转发，配好独立代理后再手动启用')}
+            trailing={
+              <CommonSwitch
+                checked={newAccountsDisabled}
+                disabled={newAccountsDisabledBusy}
+                onChange={next => void toggleNewAccountsDisabled(next)}
+              />
+            }
+          />
+        ) : null}
         <ListItem
           icon='sliders'
           title={t('自定义底部导航栏')}

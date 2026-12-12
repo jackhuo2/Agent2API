@@ -90,22 +90,30 @@ fn account_display_name(account: &Value) -> String {
 /// 「访客没有积分体系」这条由插件申报（`CheckinInfo::exclude_guest`）：
 /// 哪一家有访客概念、访客能不能签，是 provider 知识。下面按 `isGuest` /
 /// `edition` / Accio 家族的三条特判只服务**没申报的旧插件**。
-fn out_of_scope_reason(
+fn out_of_scope_reason<'a>(
     account: &Value,
     provider: &str,
-    declared: Option<&agent2api_provider_protocol::CheckinInfo>,
-) -> &'static str {
+    declared: Option<&'a agent2api_provider_protocol::CheckinInfo>,
+) -> &'a str {
     let guest = account.get("isGuest").and_then(Value::as_bool) == Some(true);
-    // 申报过的家：只有「访客排除」一种情况会让它的账号落到范围外
+    // 申报过的家：只有「访客排除」或「明确声明无每日签到」会让它的账号落到范围外
     // （其余排除条件都是网关侧的内置特判，申报家不会走到）
     if let Some(declared) = declared {
         if declared.exclude_guest && guest {
             return "访客账号没有积分体系";
         }
-        // 申报了 `plans` / `onboarding` / `growth` 但没申报每日签到的家
-        // （ZCode 只有「活动福利」）：理由要说准，别让人以为这家整个没接。
-        if !declared.daily && (declared.plans || declared.onboarding || declared.growth) {
-            return "本家没有每日签到，请到对应活动或任务标签查看";
+        if !declared.daily {
+            if let Some(description) = declared
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                return description;
+            }
+            if declared.plans || declared.onboarding || declared.growth {
+                return "本家没有每日签到，请到「福利与任务」查看";
+            }
         }
         return "没有签到链路";
     }
@@ -175,7 +183,10 @@ fn build_center(state: &ServerState, summary_only: bool) -> Value {
                 .and_then(Value::as_str)
                 .filter(|provider| !provider.is_empty())
                 .unwrap_or(crate::server::core::providers::DEFAULT_PROVIDER_ID);
-            if checkin_providers.iter().any(|id| id == provider) && checkin::supports_checkin(account) {
+            if checkin_providers.iter().any(|id| id == provider)
+                && checkin::supports_checkin(account)
+                && checkin::is_checkin_enabled(account)
+            {
                 eligible += 1;
                 if checked_in_today(account) {
                     done += 1;
@@ -212,6 +223,7 @@ fn build_center(state: &ServerState, summary_only: bool) -> Value {
                 "id": account_text(account, "id"),
                 "name": Value::from(account_display_name(account)),
                 "available": account.get("available").and_then(Value::as_bool).unwrap_or(true),
+                "checkinEnabled": checkin::is_checkin_enabled(account),
                 "checkinAt": account.get("checkinAt").cloned().unwrap_or(Value::Null),
                 "checkedInToday": checked_in_today(account),
                 "dailyCheckin": account.get("dailyCheckin").cloned().unwrap_or(Value::Null),
@@ -241,8 +253,11 @@ fn build_center(state: &ServerState, summary_only: bool) -> Value {
         .iter()
         .zip(buckets.into_iter())
         .map(|(id, rows)| {
-            let done = rows
+            let enabled_rows = rows
                 .iter()
+                .filter(|row| row.get("checkinEnabled").and_then(Value::as_bool) != Some(false));
+            let total = enabled_rows.clone().count();
+            let done = enabled_rows
                 .filter(|row| row.get("checkedInToday").and_then(Value::as_bool) == Some(true))
                 .count();
             // 插件申报的链路信息（说明 / 执行档位 / 附加 UI 钩子）。
@@ -254,7 +269,7 @@ fn build_center(state: &ServerState, summary_only: bool) -> Value {
                 "label": label_of(id),
                 "accounts": rows,
                 "doneCount": done,
-                "totalCount": rows.len(),
+                "totalCount": total,
                 "manualPlans": manual_plans,
             });
             if let Some(declared) = declared {
@@ -276,7 +291,12 @@ fn build_center(state: &ServerState, summary_only: bool) -> Value {
             row
         })
         .collect();
-    provider_rows.sort_by_key(|row| row.get("totalCount").and_then(Value::as_u64).unwrap_or(0) == 0);
+    provider_rows.sort_by_key(|row| {
+        row.get("accounts")
+            .and_then(Value::as_array)
+            .map(|accounts| accounts.is_empty())
+            .unwrap_or(true)
+    });
     let today_done: u64 = provider_rows
         .iter()
         .map(|row| row.get("doneCount").and_then(Value::as_u64).unwrap_or(0))

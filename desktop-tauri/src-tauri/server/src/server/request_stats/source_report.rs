@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use super::record::{DailyEntry, ModelAccum, RequestEntry};
-use super::source::{ApiKeyAccum, ApiKeyIdentity, ClientAccum, UsageAccum};
+use super::record::{bound_client_ip_accum, bound_model_accum, DailyEntry, ModelAccum, RequestEntry};
+use super::source::{ApiKeyAccum, ApiKeyIdentity, ClientAccum, ClientIpAccum, UsageAccum};
 use super::report::{model_breakdown_json, model_stat_key, push_model_accum, safe_rate};
 
 pub(super) fn request_usage(item: &RequestEntry) -> UsageAccum {
@@ -24,18 +24,60 @@ pub(super) fn request_usage(item: &RequestEntry) -> UsageAccum {
 }
 
 pub(super) fn merge_client(list: &mut Vec<ClientAccum>, client: &str, label: &str, usage: &UsageAccum) {
+    merge_client_with_models(list, client, label, usage, &[]);
+}
+
+pub(super) fn merge_client_with_models(
+    list: &mut Vec<ClientAccum>,
+    client: &str,
+    label: &str,
+    usage: &UsageAccum,
+    models: &[ModelAccum],
+) {
     if let Some(item) = list.iter_mut().find(|item| item.client == client) {
-        if !label.is_empty() && usage.last_used_at >= item.usage.last_used_at { item.label = label.into(); }
+        if !label.is_empty() && usage.last_used_at >= item.usage.last_used_at {
+            item.label = label.into();
+        }
         item.usage.merge(usage);
+        for model in models {
+            push_model_accum(
+                &mut item.models,
+                &model.model,
+                model.tokens,
+                model.requests,
+                model.cost_usd,
+                model.unpriced_requests,
+            );
+        }
     } else {
-        list.push(ClientAccum { client: client.to_string(), label: label.into(), usage: usage.clone() });
+        list.push(ClientAccum {
+            client: client.to_string(),
+            label: label.into(),
+            usage: usage.clone(),
+            models: models.to_vec(),
+        });
     }
 }
 
-fn merge_key(list: &mut Vec<ApiKeyAccum>, incoming: &ApiKeyAccum) {
-    if let Some(item) = list.iter_mut().find(|item| {
+pub(super) fn merge_client_ip(list: &mut Vec<ClientIpAccum>, ip: &str, usage: &UsageAccum) {
+    if let Some(item) = list.iter_mut().find(|item| item.ip == ip) {
+        item.usage.merge(usage);
+    } else {
+        list.push(ClientIpAccum {
+            ip: ip.to_string(),
+            usage: usage.clone(),
+        });
+    }
+}
+
+pub(super) fn merge_key<'a>(
+    list: &'a mut Vec<ApiKeyAccum>,
+    incoming: &ApiKeyAccum,
+) -> &'a mut ApiKeyAccum {
+    if let Some(index) = list.iter().position(|item| {
         item.identity.id == incoming.identity.id && item.identity.source == incoming.identity.source
     }) {
+        let item = &mut list[index];
         if incoming.usage.last_used_at >= item.usage.last_used_at && !incoming.identity.name.is_empty() {
             item.identity.name = incoming.identity.name.clone();
         }
@@ -53,8 +95,10 @@ fn merge_key(list: &mut Vec<ApiKeyAccum>, incoming: &ApiKeyAccum) {
                 model.unpriced_requests,
             );
         }
+        item
     } else {
         list.push(incoming.clone());
+        list.last_mut().expect("刚插入的元素必然存在")
     }
 }
 
@@ -63,18 +107,31 @@ pub(super) fn fold_sources(day: &mut DailyEntry, item: &RequestEntry) {
     let item_cost = usage.cost_usd;
     let item_unpriced = usage.unpriced_requests;
     let label = item.source.recorded_client_name();
-    merge_client(&mut day.client_stats, &item.source.client, label, &usage);
+    let model = ModelAccum {
+        model: model_stat_key(&item.model, &item.upstream_model).to_string(),
+        requests: 1,
+        tokens: item.total_tokens,
+        cost_usd: item_cost,
+        unpriced_requests: item_unpriced,
+    };
+    merge_client_with_models(
+        &mut day.client_stats,
+        &item.source.client,
+        label,
+        &usage,
+        std::slice::from_ref(&model),
+    );
+    merge_client_ip(&mut day.client_ip_stats, &item.source.client_ip, &usage);
     merge_key(&mut day.api_key_stats, &ApiKeyAccum {
         identity: item.source.api_key.clone(),
         usage: usage.clone(),
-        clients: vec![ClientAccum { client: item.source.client.clone(), label: label.into(), usage }],
-        models: vec![ModelAccum {
-            model: model_stat_key(&item.model, &item.upstream_model).to_string(),
-            requests: 1,
-            tokens: item.total_tokens,
-            cost_usd: item_cost,
-            unpriced_requests: item_unpriced,
+        clients: vec![ClientAccum {
+            client: item.source.client.clone(),
+            label: label.into(),
+            usage,
+            models: Vec::new(),
         }],
+        models: vec![model],
     });
 }
 
@@ -96,6 +153,7 @@ pub(super) fn key_label(identity: &ApiKeyIdentity) -> String {
     match identity.source.as_str() {
         "none" => "免鉴权调用".to_string(),
         "env" => "环境变量 Key".to_string(),
+        "local_direct" => "本机直连".to_string(),
         "key" if !identity.name.is_empty() => identity.name.clone(),
         "key" => identity.id.clone(),
         _ => "历史未记录 Key".to_string(),
@@ -178,37 +236,269 @@ pub(super) fn day_sources(day: &DailyEntry) -> (Vec<ClientAccum>, Vec<ApiKeyAccu
     (clients, keys)
 }
 
+pub(super) fn day_client_ips(day: &DailyEntry) -> Vec<ClientIpAccum> {
+    let mut ips = day.client_ip_stats.clone();
+    let missing = remainder(day, ips.iter().map(|item| item.usage.clone()));
+    if missing.requests > 0 || missing.tokens > 0 {
+        merge_client_ip(&mut ips, "", &missing);
+    }
+    ips
+}
+
 pub(super) fn source_totals(
-    daily: &BTreeMap<String, DailyEntry>, start: &str, end: &str,
-) -> (Vec<ClientAccum>, Vec<ApiKeyAccum>) {
+    daily: &BTreeMap<String, DailyEntry>,
+    start: &str,
+    end: &str,
+) -> (Vec<ClientAccum>, Vec<ClientIpAccum>, Vec<ApiKeyAccum>) {
+    let mut clients = Vec::new();
+    let mut client_ips = Vec::new();
+    let mut keys = Vec::new();
+    for (_, day) in daily.range(start.to_string()..=end.to_string()) {
+        let (day_clients, day_keys) = day_sources(day);
+        for client in day_clients {
+            merge_client_with_models(
+                &mut clients,
+                &client.client,
+                &client.label,
+                &client.usage,
+                &client.models,
+            );
+        }
+        for ip in day_client_ips(day) {
+            merge_client_ip(&mut client_ips, &ip.ip, &ip.usage);
+        }
+        for key in day_keys {
+            merge_key(&mut keys, &key);
+        }
+    }
+    for client in &mut clients {
+        bound_model_accum(&mut client.models);
+    }
+    for key in &mut keys {
+        bound_model_accum(&mut key.models);
+    }
+    bound_client_ip_accum(&mut client_ips);
+    (clients, client_ips, keys)
+}
+
+fn build_client_ips(list: &[ClientIpAccum]) -> Vec<Value> {
+    let mut rows: Vec<_> = list
+        .iter()
+        .filter(|item| item.usage.requests > 0 || item.usage.tokens > 0)
+        .collect();
+    rows.sort_by(|left, right| {
+        right
+            .usage
+            .tokens
+            .cmp(&left.usage.tokens)
+            .then(right.usage.requests.cmp(&left.usage.requests))
+            .then(left.ip.cmp(&right.ip))
+    });
+    rows.into_iter()
+        .take(200)
+        .map(|item| {
+            let mut row = usage_json(&item.usage);
+            if let Some(object) = row.as_object_mut() {
+                let label = if item.ip.is_empty() {
+                    "未记录 IP"
+                } else {
+                    item.ip.as_str()
+                };
+                object.insert("id".to_string(), json!(item.ip));
+                object.insert("label".to_string(), json!(label));
+                object.insert(
+                    "filterValue".to_string(),
+                    json!(if item.ip.is_empty() {
+                        "__unknown__"
+                    } else {
+                        item.ip.as_str()
+                    }),
+                );
+            }
+            row
+        })
+        .collect()
+}
+
+fn build_client_api_keys(keys: &[ApiKeyAccum], client_id: &str) -> Vec<Value> {
+    struct KeySlice<'a> {
+        identity: &'a ApiKeyIdentity,
+        usage: UsageAccum,
+    }
+    let mut rows: Vec<KeySlice<'_>> = keys
+        .iter()
+        .filter_map(|key| {
+            let mut usage = UsageAccum::default();
+            for c in key.clients.iter().filter(|c| c.client == client_id) {
+                usage.merge(&c.usage);
+            }
+            if usage.requests > 0 || usage.tokens > 0 {
+                Some(KeySlice { identity: &key.identity, usage })
+            } else {
+                None
+            }
+        })
+        .collect();
+    rows.sort_by(|left, right| {
+        right
+            .usage
+            .tokens
+            .cmp(&left.usage.tokens)
+            .then(right.usage.requests.cmp(&left.usage.requests))
+            .then(left.identity.filter_value().cmp(&right.identity.filter_value()))
+    });
+    rows.into_iter()
+        .map(|item| {
+            let mut row = usage_json(&item.usage);
+            if let Some(object) = row.as_object_mut() {
+                object.insert("id".to_string(), json!(item.identity.id));
+                object.insert("label".to_string(), json!(key_label(item.identity)));
+                object.insert("source".to_string(), json!(item.identity.source));
+                object.insert("filterValue".to_string(), json!(item.identity.filter_value()));
+            }
+            row
+        })
+        .collect()
+}
+
+fn build_source_details(
+    clients: &[ClientAccum],
+    keys: &[ApiKeyAccum],
+    key: Option<&str>,
+    client: Option<&str>,
+) -> (Option<Value>, Option<Value>) {
+    let detail = key
+        .and_then(|filter| keys.iter().find(|item| item.identity.filter_value() == filter))
+        .map(|item| {
+            json!({
+                "filterValue": item.identity.filter_value(),
+                "label": key_label(&item.identity),
+                "requests": item.usage.requests,
+                "totalTokens": item.usage.tokens,
+                "costUsd": item.usage.cost_usd,
+                "unpricedRequests": item.usage.unpriced_requests,
+                "detailsComplete": item.clients.iter().map(|c| c.usage.requests).sum::<i64>() == item.usage.requests,
+                "clients": build_clients(&item.clients),
+                "models": model_rows(&item.models),
+            })
+        })
+        .or_else(|| {
+            key.map(|filter| {
+                json!({
+                    "filterValue": filter,
+                    "requests": 0,
+                    "totalTokens": 0,
+                    "detailsComplete": true,
+                    "clients": [],
+                    "models": [],
+                })
+            })
+        });
+    let client_detail = client.map(|client_id| {
+        let matched = clients.iter().find(|item| item.client == client_id);
+        let label = matched
+            .map(|item| {
+                crate::server::core::client::display_name(
+                    &item.client,
+                    if item.label.is_empty() {
+                        client_label(&item.client)
+                    } else {
+                        &item.label
+                    },
+                )
+            })
+            .unwrap_or_else(|| {
+                crate::server::core::client::display_name(client_id, client_label(client_id))
+            });
+        let total_reqs = matched.map(|item| item.usage.requests).unwrap_or(0);
+        let api_keys = build_client_api_keys(keys, client_id);
+        let api_keys_reqs: i64 = api_keys
+            .iter()
+            .filter_map(|row| row["requests"].as_i64())
+            .sum();
+        let models_slice = matched.map(|item| item.models.as_slice()).unwrap_or(&[]);
+        let models_reqs: i64 = models_slice.iter().map(|row| row.requests).sum();
+        json!({
+            "id": client_id,
+            "label": label,
+            "requests": total_reqs,
+            "totalTokens": matched.map(|item| item.usage.tokens).unwrap_or(0),
+            "costUsd": matched.map(|item| item.usage.cost_usd).unwrap_or(0.0),
+            "unpricedRequests": matched.map(|item| item.usage.unpriced_requests).unwrap_or(0),
+            "apiKeysComplete": api_keys_reqs >= total_reqs,
+            "modelsComplete": models_reqs >= total_reqs,
+            "apiKeys": api_keys,
+            "models": model_rows(models_slice),
+        })
+    });
+    (detail, client_detail)
+}
+
+pub(super) fn source_summary(
+    daily: &BTreeMap<String, DailyEntry>,
+    start: &str,
+    end: &str,
+    key: Option<&str>,
+    client: Option<&str>,
+) -> Value {
+    let (clients, client_ips, keys) = source_totals(daily, start, end);
+    let (detail, client_detail) = build_source_details(&clients, &keys, key, client);
+    json!({
+        "clients": build_clients(&clients),
+        "clientIps": build_client_ips(&client_ips),
+        "apiKeys": build_keys(&keys),
+        "apiKeyDetail": detail,
+        "clientDetail": client_detail,
+    })
+}
+
+/// 轻量来源明细视图（`view=sourceDetail`）：仅聚合目标客户端 / API Key 的分布明细，
+/// 避免每次点选来源或切换时间区间都重算并重传整份报表。
+pub(super) fn source_detail_only(
+    daily: &BTreeMap<String, DailyEntry>,
+    start: &str,
+    end: &str,
+    key: Option<&str>,
+    client: Option<&str>,
+) -> Value {
     let mut clients = Vec::new();
     let mut keys = Vec::new();
     for (_, day) in daily.range(start.to_string()..=end.to_string()) {
         let (day_clients, day_keys) = day_sources(day);
-        for client in day_clients { merge_client(&mut clients, &client.client, &client.label, &client.usage); }
-        for key in day_keys { merge_key(&mut keys, &key); }
+        if let Some(target_client) = client {
+            for item in day_clients {
+                if item.client == target_client {
+                    merge_client_with_models(
+                        &mut clients,
+                        &item.client,
+                        &item.label,
+                        &item.usage,
+                        &item.models,
+                    );
+                }
+            }
+        }
+        for item in day_keys {
+            if let Some(target_key) = key {
+                if item.identity.filter_value() == target_key {
+                    merge_key(&mut keys, &item);
+                }
+            } else if client.is_some() {
+                merge_key(&mut keys, &item);
+            }
+        }
     }
-    (clients, keys)
-}
-
-pub(super) fn source_summary(
-    daily: &BTreeMap<String, DailyEntry>, start: &str, end: &str, key: Option<&str>,
-) -> Value {
-    let (clients, keys) = source_totals(daily, start, end);
-    let detail = key.and_then(|filter| keys.iter().find(|item| item.identity.filter_value() == filter))
-        .map(|item| json!({
-            "filterValue": item.identity.filter_value(),
-            "label": key_label(&item.identity),
-            "requests": item.usage.requests,
-            "totalTokens": item.usage.tokens,
-            "costUsd": item.usage.cost_usd,
-            "unpricedRequests": item.usage.unpriced_requests,
-            "detailsComplete": item.clients.iter().map(|client| client.usage.requests).sum::<i64>() == item.usage.requests,
-            "clients": build_clients(&item.clients),
-            "models": model_rows(&item.models),
-        }))
-        .or_else(|| key.map(|filter| json!({ "filterValue": filter, "requests": 0, "totalTokens": 0, "detailsComplete": true, "clients": [], "models": [] })));
-    json!({ "clients": build_clients(&clients), "apiKeys": build_keys(&keys), "apiKeyDetail": detail })
+    for item in &mut clients {
+        bound_model_accum(&mut item.models);
+    }
+    for item in &mut keys {
+        bound_model_accum(&mut item.models);
+    }
+    let (detail, client_detail) = build_source_details(&clients, &keys, key, client);
+    json!({
+        "apiKeyDetail": detail,
+        "clientDetail": client_detail,
+    })
 }
 
 fn model_rows(models: &[ModelAccum]) -> Vec<Value> {

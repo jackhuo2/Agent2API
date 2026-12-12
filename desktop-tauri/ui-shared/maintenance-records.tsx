@@ -7,7 +7,7 @@ import { t } from '../ui-kit/src/i18n'
 import { MaintenanceDetailDialog } from './maintenance-details'
 import { RunCounts, RunStatus, RowChevron } from './maintenance-shared'
 import { duration, maintenanceLabel, sourceLabel, stamp } from './maintenance-format'
-import type { MaintenanceDetail, MaintenanceQuery, MaintenanceRun, MaintenanceTaskId } from './maintenance-types'
+import type { MaintenanceDetail, MaintenanceQuery, MaintenanceRun } from './maintenance-types'
 
 /**
  * 执行记录：工具条 + 可滚动表格 + 底栏翻页 + 逐项明细弹窗。
@@ -38,28 +38,18 @@ export function MaintenanceRecords({ compact, loading, busy, runs, total, page, 
   onRetry(runId: string, itemId?: string): void
   onAccount?(accountId: string): void
 }) {
-  const taskOptions: Array<{ value: MaintenanceTaskId | ''; label: string }> = [
-    { value: '', label: t('全部类型') },
-    { value: 'credentialMaintenance', label: t('凭证维护') },
-    { value: 'modelRefresh', label: t('模型目录更新') },
-    { value: 'updateCheck', label: t('软件检查更新') },
-    { value: 'pluginCatalogCheck', label: t('社区插件检查') },
-    { value: 'magpiePluginCheck', label: t('Magpie 插件检查') },
-  ]
   const resultOptions = [{ value: '', label: t('全部结果') }, { value: 'failed', label: t('有失败项') }, { value: 'success', label: t('无失败项') }]
   const sourceOptions = [{ value: '', label: t('全部触发方式') }, { value: 'automatic', label: t('自动触发') }, { value: 'manual', label: t('手动触发') }]
   const filtered = Boolean(query.taskId || query.source || query.status || query.keyword)
 
   return <Card className='maintenance-records'>
     <div className='maintenance-toolbar'>
-      <span className='maintenance-toolbar-title'>{t('执行记录')}</span>
-      <span className='maintenance-toolbar-sub'>{t('自动和手动维护，统一在这里查看')}</span>
-      <Select value={query.taskId} onValueChange={value => onQuery({ taskId: (value ?? '') as MaintenanceTaskId | '' })}>
-        <SelectTrigger aria-label={t('维护类型')} className='min-w-[144px]'>
-          <SelectValue>{taskOptions.find(option => option.value === query.taskId)?.label}</SelectValue>
-        </SelectTrigger>
-        <SelectContent>{taskOptions.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
-      </Select>
+      <span className='maintenance-toolbar-title'>
+        {t('执行记录')}
+        <span className='maintenance-toolbar-scope'>
+          · {query.taskId ? maintenanceLabel(query.taskId) : t('全部维护项')}
+        </span>
+      </span>
       <Select value={query.status} onValueChange={value => onQuery({ status: (value ?? '') as MaintenanceQuery['status'] })}>
         <SelectTrigger aria-label={t('执行结果')} className='min-w-[124px]'>
           <SelectValue>{resultOptions.find(option => option.value === query.status)?.label}</SelectValue>
@@ -94,28 +84,37 @@ export function MaintenanceRecords({ compact, loading, busy, runs, total, page, 
         </div>)}
         {!runs.length ? <Empty>{filtered ? t('没有符合筛选条件的维护记录') : t('暂无维护记录，首次执行后会自动保存')}</Empty> : null}
       </div>
-      : <Table containerClassName='maintenance-scroll min-h-0 flex-1' className='maintenance-history-table'>
+      : <Table id='maintenance-history-table' containerClassName='maintenance-scroll min-h-0 flex-1' className='maintenance-history-table table-fixed'>
+        <colgroup>
+          <col data-col='time' className='w-[17%]' />
+          <col data-col='task' className='w-[15%]' />
+          <col data-col='source' className='w-[11%]' />
+          <col data-col='status' className='w-[11%]' />
+          <col data-col='summary' className='w-[25%]' />
+          <col data-col='duration' className='w-[10%]' />
+          <col data-col='action' className='w-[11%]' />
+        </colgroup>
         <TableHeader><TableRow>
-          <TableHead>{t('执行时间')}</TableHead>
-          <TableHead>{t('维护类型')}</TableHead>
-          <TableHead>{t('触发方式')}</TableHead>
-          <TableHead>{t('结果')}</TableHead>
-          <TableHead>{t('执行汇总')}</TableHead>
-          <TableHead>{t('耗时')}</TableHead>
-          <TableHead className='text-right'>{t('操作')}</TableHead>
+          <TableHead data-col='time'>{t('执行时间')}</TableHead>
+          <TableHead data-col='task'>{t('维护类型')}</TableHead>
+          <TableHead data-col='source'>{t('触发方式')}</TableHead>
+          <TableHead data-col='status'>{t('结果')}</TableHead>
+          <TableHead data-col='summary'>{t('执行汇总')}</TableHead>
+          <TableHead data-col='duration'>{t('耗时')}</TableHead>
+          <TableHead data-col='action'>{t('操作')}</TableHead>
         </TableRow></TableHeader>
         <TableBody>
           {runs.map(run => <TableRow key={run.id}>
-            <TableCell><span className='maintenance-num'>{stamp(run.startedAt)}</span></TableCell>
-            <TableCell>
+            <TableCell className='text-center'><span className='maintenance-num'>{stamp(run.startedAt)}</span></TableCell>
+            <TableCell className='text-center'>
               {maintenanceLabel(run.taskId)}
               {run.retryOf ? <span className='maintenance-retry-label'>{t('失败重试')}</span> : null}
             </TableCell>
-            <TableCell>{sourceLabel(run.source)}</TableCell>
-            <TableCell><RunStatus status={run.status} /></TableCell>
-            <TableCell><RunCounts run={run} /></TableCell>
-            <TableCell><span className='maintenance-num'>{duration(run.durationMs)}</span></TableCell>
-            <TableCell className='text-right'>
+            <TableCell className='text-center'>{sourceLabel(run.source)}</TableCell>
+            <TableCell className='text-center'><RunStatus status={run.status} /></TableCell>
+            <TableCell className='text-center'><RunCounts run={run} /></TableCell>
+            <TableCell className='text-center'><span className='maintenance-num'>{duration(run.durationMs)}</span></TableCell>
+            <TableCell className='text-center'>
               <Button size='sm' variant='link' className='hover:no-underline' onClick={() => onToggle(run.id)}>
                 {t('查看明细')}
                 <RowChevron />

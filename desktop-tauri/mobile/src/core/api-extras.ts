@@ -6,6 +6,7 @@ import {
   refreshPanelAuthIfExpiring,
   resolveUrl,
 } from './client'
+import { markNetworkFailure, markNetworkSuccess } from './network'
 import { serverIdentity } from './servers'
 
 /* ─── 对话（AI 助手） ────────────────────────────────────── */
@@ -130,12 +131,23 @@ export async function streamAssistantChat(options: {
       headers['x-api-key'] = options.apiKey
       headers.Authorization = `Bearer ${options.apiKey}`
     }
-    return fetch(target, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: options.signal,
-    })
+    try {
+      const resp = await fetch(target, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: options.signal,
+      })
+      if (resp.status !== 502 && resp.status !== 503 && resp.status !== 504) {
+        markNetworkSuccess(identity)
+      }
+      return resp
+    } catch (error) {
+      if (!options.signal?.aborted && !(error instanceof DOMException && error.name === 'AbortError')) {
+        markNetworkFailure(error instanceof Error ? error.message : String(error), identity)
+      }
+      throw error
+    }
   }
 
   await refreshPanelAuthIfExpiring()
@@ -147,11 +159,16 @@ export async function streamAssistantChat(options: {
   if (!response.ok || !response.body) {
     const text = await response.text().catch(() => '')
     let message = text.trim()
+    let parsedJson = false
     try {
       const parsed = JSON.parse(text)
+      parsedJson = true
       message = String(parsed?.error?.message || parsed?.error || message)
     } catch {
       /* ignore */
+    }
+    if (!parsedJson && (response.status === 502 || response.status === 503 || response.status === 504)) {
+      markNetworkFailure(`HTTP ${response.status}`, identity)
     }
     throw new ApiError(message || `HTTP ${response.status}`, response.status)
   }
@@ -218,6 +235,8 @@ export type RequestRow = {
   model?: string
   clientModel?: string
   upstreamModel?: string
+  clientProtocol?: string
+  upstreamProtocol?: string
   accountId?: string
   accountName?: string
   provider?: string
@@ -225,6 +244,7 @@ export type RequestRow = {
   status?: number
   durationMs?: number
   firstResponseMs?: number | null
+  isStream?: boolean | null
   attempts?: number
   error?: string | null
   promptTokens?: number
@@ -247,6 +267,15 @@ export type RequestPage = {
   running?: number
 }
 
+export type RequestFilterOptions = {
+  models?: string[]
+  providers?: Array<{ id?: string; label?: string }>
+}
+
+export function fetchRequestFilters(signal?: AbortSignal): Promise<RequestFilterOptions> {
+  return apiCall<RequestFilterOptions>('/api/stats/requests/filters', { signal })
+}
+
 export function fetchRequests(
   params: {
     offset?: number
@@ -254,16 +283,21 @@ export function fetchRequests(
     status?: 'ok' | 'error' | 'running'
     model?: string
     provider?: string
+    start?: number
+    end?: number
   },
   signal?: AbortSignal,
 ): Promise<RequestPage> {
   const query = new URLSearchParams()
-  query.set('limit', String(params.limit || 40))
+  query.set('limit', String(params.limit || 50))
   query.set('view', 'list')
+  query.set('summary', '0')
   if (params.offset) query.set('offset', String(params.offset))
   if (params.status) query.set('status', params.status)
   if (params.model) query.set('model', params.model)
   if (params.provider) query.set('provider', params.provider)
+  if (params.start) query.set('start', String(params.start))
+  if (params.end) query.set('end', String(params.end))
   return apiCall<RequestPage>(`/api/stats/requests?${query.toString()}`, { signal })
 }
 
@@ -283,10 +317,12 @@ export function clearRequests(mode: 'raw' | 'all' = 'all'): Promise<unknown> {
 }
 
 export type LogEntry = {
+  id?: number
   ts?: number
   level?: string
   category?: string
   message?: string
+  data?: Record<string, unknown> | null
   provider?: string
   accountId?: string
   model?: string
@@ -329,6 +365,9 @@ export type ForwardingBundle = {
     bodyTimeoutSeconds?: number
   }
   sanitize: boolean
+  privacyEnabled: boolean
+  privacyEphemeral: boolean
+  privacyRevision: string
   keepaliveStrip: boolean
   developerRoleCompat: boolean
   reasoningCollapse: boolean
@@ -336,7 +375,7 @@ export type ForwardingBundle = {
 }
 
 export async function fetchForwardingBundle(signal?: AbortSignal): Promise<ForwardingBundle> {
-  const [ac, retry, timeouts, san, ka, dev, rc, cors] = await Promise.all([
+  const [ac, retry, timeouts, san, priv, ka, dev, rc, cors] = await Promise.all([
     apiCall<{ autoContinue?: boolean; autoContinueMaxRounds?: number }>('/api/auto-continue', {
       signal,
     }).catch(() => ({})),
@@ -352,6 +391,9 @@ export async function fetchForwardingBundle(signal?: AbortSignal): Promise<Forwa
       bodyTimeoutSeconds?: number
     }>('/api/timeouts', { signal }).catch(() => ({})),
     apiCall<{ sanitizeBlacklistFingerprints?: boolean }>('/api/sanitize', { signal }).catch(
+      () => ({}),
+    ),
+    apiCall<{ enabled?: boolean; ephemeralPlaceholders?: boolean; revision?: string }>('/api/privacy', { signal }).catch(
       () => ({}),
     ),
     apiCall<{ stripNewlineKeepalive?: boolean }>('/api/keepalive-strip', { signal }).catch(
@@ -370,6 +412,11 @@ export async function fetchForwardingBundle(signal?: AbortSignal): Promise<Forwa
     retry,
     timeouts,
     sanitize: Boolean((san as { sanitizeBlacklistFingerprints?: boolean }).sanitizeBlacklistFingerprints),
+    privacyEnabled: Boolean((priv as { enabled?: boolean }).enabled),
+    privacyEphemeral: Boolean((priv as { ephemeralPlaceholders?: boolean }).ephemeralPlaceholders),
+    privacyRevision: typeof (priv as { revision?: unknown }).revision === 'string'
+      ? String((priv as { revision?: string }).revision)
+      : '',
     keepaliveStrip: Boolean((ka as { stripNewlineKeepalive?: boolean }).stripNewlineKeepalive),
     developerRoleCompat: Boolean((dev as { developerRoleCompat?: boolean }).developerRoleCompat),
     reasoningCollapse: Boolean(
@@ -404,11 +451,12 @@ export function saveTimeoutSettings(patch: {
 }
 
 export function saveCompatSwitch(
-  kind: 'sanitize' | 'keepalive-strip' | 'developer-role-compat' | 'reasoning-collapse' | 'cors',
+  kind: 'sanitize' | 'privacy' | 'keepalive-strip' | 'developer-role-compat' | 'reasoning-collapse' | 'cors',
   enabled: boolean,
 ): Promise<unknown> {
   const map: Record<typeof kind, { path: string; body: Record<string, boolean> }> = {
     sanitize: { path: '/api/sanitize', body: { sanitizeBlacklistFingerprints: enabled } },
+    privacy: { path: '/api/privacy', body: { enabled } },
     'keepalive-strip': { path: '/api/keepalive-strip', body: { stripNewlineKeepalive: enabled } },
     'developer-role-compat': {
       path: '/api/developer-role-compat',
@@ -422,6 +470,14 @@ export function saveCompatSwitch(
   }
   const target = map[kind]
   return apiCall(target.path, { method: 'PUT', body: target.body })
+}
+
+export function savePrivacyQuickSettings(patch: {
+  enabled?: boolean
+  ephemeralPlaceholders?: boolean
+  revision?: string
+}): Promise<{ enabled?: boolean; ephemeralPlaceholders?: boolean; revision?: string }> {
+  return apiCall('/api/privacy', { method: 'PUT', body: patch })
 }
 
 export function fetchDebugMode(signal?: AbortSignal): Promise<{ debugMode?: boolean }> {
@@ -456,5 +512,17 @@ export function changePanelPassword(
   oldPassword: string,
   newPassword: string,
 ): Promise<{ changed?: boolean }> {
-  return apiCall('/api/panel/password', { method: 'POST', body: { oldPassword, newPassword } })
+  return apiCall('/api/panel/change-password', { method: 'POST', body: { oldPassword, newPassword } })
+}
+
+export function fetchUsageSchedule(
+  signal?: AbortSignal,
+): Promise<import('../../../ui-shared/usage-query-settings').UsageScheduleSettings> {
+  return apiCall('/api/usage-schedule', { signal })
+}
+
+export function saveUsageSchedule(
+  patch: Partial<import('../../../ui-shared/usage-query-settings').UsageScheduleSettings>,
+): Promise<import('../../../ui-shared/usage-query-settings').UsageScheduleSettings> {
+  return apiCall('/api/usage-schedule', { method: 'PUT', body: patch })
 }
